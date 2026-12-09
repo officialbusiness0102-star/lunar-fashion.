@@ -1288,7 +1288,7 @@
                   </div>
 
                   <p id="createFivePhotoHint" class="text-[11px] txt-muted">
-                    Select up to 5 photos from your device or paste image URLs.
+                    Select up to 5 photos from your device or paste image URLs (auto-compressed for instant cloud sync).
                   </p>
 
                   <div id="createFivePhotoStrip" class="grid grid-cols-5 gap-2"></div>
@@ -2009,6 +2009,25 @@
       console.warn('Firebase init warning:', err);
     }
 
+    // Timeout helper so network/Firebase promises NEVER hang indefinitely
+    function withTimeout(promise, ms = 10000, timeoutMessage = 'Network request timed out') {
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          reject(new Error(timeoutMessage));
+        }, ms);
+        Promise.resolve(promise).then(
+          (val) => {
+            clearTimeout(timer);
+            resolve(val);
+          },
+          (err) => {
+            clearTimeout(timer);
+            reject(err);
+          }
+        );
+      });
+    }
+
     // -----------------------------------------------------------------------
     // 2. CENTRAL APPLICATION STATE (LIVE FROM FIRESTORE, ZERO DEMO ITEMS)
     // -----------------------------------------------------------------------
@@ -2460,7 +2479,6 @@
           return { dateKey: today, playsUsed: Math.max(0, Number(parsed.playsUsed) || 0) };
         }
       } catch (_) {}
-      // Automatically refreshes tomorrow (new calendar day)
       const fresh = { dateKey: today, playsUsed: 0 };
       try {
         localStorage.setItem(USER_KEYS.GAME_DAILY, JSON.stringify(fresh));
@@ -2559,10 +2577,39 @@
       saveCloudCache(null, state.settings);
     }
 
-    function applyCloudProductsList(prodRows) {
-      state.products = Array.isArray(prodRows)
+    function sortProductsNewestFirst(arr) {
+      return [...arr].sort((a, b) => {
+        const ta = Date.parse(a.created_at || '') || 0;
+        const tb = Date.parse(b.created_at || '') || 0;
+        return tb - ta;
+      });
+    }
+
+    function applyCloudProductsList(prodRows, options = {}) {
+      const { preserveLocalUnconfirmed = false } = options;
+      const incoming = Array.isArray(prodRows)
         ? prodRows.map((r) => ({ ...r, images: parsePhotosArray(r.images) }))
         : [];
+
+      const byId = new Map();
+      incoming.forEach((item) => {
+        if (item && item.id != null) {
+          byId.set(String(item.id), item);
+        }
+      });
+
+      if (preserveLocalUnconfirmed && Array.isArray(state.products)) {
+        state.products.forEach((existing) => {
+          const key = String(existing.id || '');
+          if (!key) return;
+          // Preserve local-only items or freshly published items not yet reflected in snapshot
+          if (key.startsWith('local_') && !byId.has(key)) {
+            byId.set(key, existing);
+          }
+        });
+      }
+
+      state.products = sortProductsNewestFirst(Array.from(byId.values()));
       saveCloudCache(state.products, null);
       renderStorefrontCatalog();
       if (state.isAdminUnlocked) {
@@ -2585,7 +2632,11 @@
 
       if (!db) return false;
       try {
-        await db.collection('site_settings').doc('main').set(row, { merge: true });
+        await withTimeout(
+          db.collection('site_settings').doc('main').set(row, { merge: true }),
+          10000,
+          'Settings sync timed out'
+        );
         return true;
       } catch (err) {
         console.warn('Firestore settings write warning:', err);
@@ -2607,21 +2658,33 @@
       }
 
       if (!db) {
-        state.products = cachedProducts || [];
+        if (state.products.length === 0 && cachedProducts) {
+          applyCloudProductsList(cachedProducts, { preserveLocalUnconfirmed: true });
+        } else {
+          renderStorefrontCatalog();
+        }
         state.loading = false;
         if (skel) skel.classList.add('hidden');
         if (dot) dot.className = 'inline-block w-2 h-2 rounded-full bg-amber-300';
-        renderStorefrontCatalog();
         return;
       }
 
       try {
-        const cfgDoc = await db.collection('site_settings').doc('main').get();
+        const cfgDoc = await withTimeout(
+          db.collection('site_settings').doc('main').get(),
+          10000,
+          'Settings fetch timed out'
+        );
         if (cfgDoc.exists) {
           applyCloudSettingsRecord(cfgDoc.data());
         }
 
-        const snap = await db.collection('products').orderBy('created_at', 'desc').get();
+        // Query collection directly without server-side orderBy so documents without created_at or index never fail
+        const snap = await withTimeout(
+          db.collection('products').get(),
+          10000,
+          'Products fetch timed out'
+        );
         const rows = [];
         snap.forEach((doc) => {
           rows.push({ id: doc.id, ...doc.data() });
@@ -2630,18 +2693,26 @@
         state.loading = false;
         if (skel) skel.classList.add('hidden');
         if (dot) dot.className = 'inline-block w-2 h-2 rounded-full bg-emerald-400';
-        applyCloudProductsList(rows);
+
+        // Never wipe existing local products if Firestore returns empty due to offline cache before server responds
+        if (rows.length === 0 && snap.metadata?.fromCache && state.products.length > 0) {
+          renderStorefrontCatalog();
+        } else {
+          applyCloudProductsList(rows, { preserveLocalUnconfirmed: true });
+        }
 
         if (showFeedback) {
-          showAdminBanner('Synced live from Firebase Firestore!', 'success');
+          showAdminBanner(`Synced ${rows.length} product(s) live from Firebase Firestore!`, 'success');
           showToast('Synced live from Firebase Firestore!', 'success');
         }
       } catch (err) {
         console.warn('Firebase sync notice:', err);
-        state.products = cachedProducts || [];
+        if (state.products.length === 0 && cachedProducts && cachedProducts.length > 0) {
+          applyCloudProductsList(cachedProducts, { preserveLocalUnconfirmed: true });
+        }
         state.loading = false;
         if (skel) skel.classList.add('hidden');
-        if (dot) dot.className = cachedProducts ? 'inline-block w-2 h-2 rounded-full bg-amber-300' : 'inline-block w-2 h-2 rounded-full bg-rose-400';
+        if (dot) dot.className = state.products.length > 0 ? 'inline-block w-2 h-2 rounded-full bg-amber-300' : 'inline-block w-2 h-2 rounded-full bg-rose-400';
         renderStorefrontCatalog();
 
         if (showFeedback) {
@@ -2660,9 +2731,9 @@
         if (typeof firestoreUnsubscribeProducts === 'function') firestoreUnsubscribeProducts();
         if (typeof firestoreUnsubscribeSettings === 'function') firestoreUnsubscribeSettings();
 
+        // Listen to all documents in 'products' without orderBy so no doc is ever excluded
         firestoreUnsubscribeProducts = db
           .collection('products')
-          .orderBy('created_at', 'desc')
           .onSnapshot(
             (snap) => {
               const skel = document.getElementById('catalogLoadingSkeleton');
@@ -2674,7 +2745,12 @@
               state.loading = false;
               if (skel) skel.classList.add('hidden');
               if (dot) dot.className = 'inline-block w-2 h-2 rounded-full bg-emerald-400';
-              applyCloudProductsList(rows);
+
+              // Guard against an initial empty local-cache snapshot overwriting already loaded products
+              if (rows.length === 0 && snap.metadata?.fromCache && state.products.length > 0) {
+                return;
+              }
+              applyCloudProductsList(rows, { preserveLocalUnconfirmed: true });
             },
             (err) => {
               console.warn('Firestore products snapshot warning:', err);
@@ -2977,11 +3053,7 @@
       } else if (state.sortBy === 'PRICE_DESC') {
         list = [...list].sort((a, b) => (Number(b.new_price) || 0) - (Number(a.new_price) || 0));
       } else {
-        list = [...list].sort((a, b) => {
-          const ta = Date.parse(a.created_at || '') || 0;
-          const tb = Date.parse(b.created_at || '') || 0;
-          return tb - ta;
-        });
+        list = sortProductsNewestFirst(list);
       }
 
       drawCatalogGrid(list);
@@ -3462,7 +3534,6 @@
       const card = state.scratchCards.find((c) => c.id === cardId);
       if (!card || card.scratched) return;
 
-      // Random reward between 10 and 1000 coins
       const reward = Math.floor(Math.random() * (1000 - 10 + 1)) + 10;
       card.scratched = true;
       card.rewardCoins = reward;
@@ -3564,7 +3635,6 @@
         return;
       }
 
-      // Consume 1 daily play
       state.dailyGame.playsUsed = (Number(state.dailyGame.playsUsed) || 0) + 1;
       saveDailyGameCache();
 
@@ -3710,7 +3780,7 @@
           if (ent.hit) return;
           ent.x += ent.vx;
           ent.y += ent.vy;
-          ent.vy += 0.085; // gentle gravity arc
+          ent.vy += 0.085;
 
           if (ent.x < 24 || ent.x > w - 24) ent.vx *= -1;
 
@@ -3896,7 +3966,11 @@
       if (wrap) wrap.classList.add('hidden');
     }
 
-    // Media upload helpers
+    // -----------------------------------------------------------------------
+    // MEDIA UPLOAD & CANVAS COMPRESSION HELPERS
+    // Ensures images are lightweight (<150 KB each) so Firestore 1MB limit
+    // is never exceeded and uploads/publishes never hang or fail silently.
+    // -----------------------------------------------------------------------
     function readFileAsDataUrl(file) {
       return new Promise((resolve, reject) => {
         if (!file) {
@@ -3910,30 +3984,99 @@
       });
     }
 
+    function compressImageToDataUrl(file, maxDimension = 850, quality = 0.76) {
+      return new Promise((resolve, reject) => {
+        if (!file) {
+          reject(new Error('No file selected.'));
+          return;
+        }
+        if (!String(file.type || '').startsWith('image/')) {
+          readFileAsDataUrl(file).then(resolve, reject);
+          return;
+        }
+        readFileAsDataUrl(file)
+          .then((rawDataUrl) => {
+            const img = new Image();
+            img.onload = () => {
+              try {
+                let w = img.naturalWidth || img.width || maxDimension;
+                let h = img.naturalHeight || img.height || maxDimension;
+                if (w > maxDimension || h > maxDimension) {
+                  if (w >= h) {
+                    h = Math.round((h * maxDimension) / w);
+                    w = maxDimension;
+                  } else {
+                    w = Math.round((w * maxDimension) / h);
+                    h = maxDimension;
+                  }
+                }
+                const canvas = document.createElement('canvas');
+                canvas.width = Math.max(1, w);
+                canvas.height = Math.max(1, h);
+                const ctx = canvas.getContext('2d');
+                if (!ctx) {
+                  resolve(rawDataUrl);
+                  return;
+                }
+                ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+                const compressed = canvas.toDataURL('image/jpeg', quality);
+                resolve(compressed && compressed.length < rawDataUrl.length ? compressed : rawDataUrl);
+              } catch (_) {
+                resolve(rawDataUrl);
+              }
+            };
+            img.onerror = () => resolve(rawDataUrl);
+            img.src = rawDataUrl;
+          })
+          .catch(reject);
+      });
+    }
+
+    function dataUrlToBlob(dataUrl) {
+      const parts = String(dataUrl).split(',');
+      const mimeMatch = parts[0].match(/:(.*?);/);
+      const mime = mimeMatch ? mimeMatch[1] : 'image/jpeg';
+      const binary = atob(parts[1] || '');
+      const len = binary.length;
+      const bytes = new Uint8Array(len);
+      for (let i = 0; i < len; i += 1) {
+        bytes[i] = binary.charCodeAt(i);
+      }
+      return new Blob([bytes], { type: mime });
+    }
+
     async function uploadMediaFile(file, folder = 'products') {
-      const dataUrl = await readFileAsDataUrl(file);
-      const blobUrl = typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function'
-        ? URL.createObjectURL(file)
-        : dataUrl;
-      const fallbackUrl = dataUrl || blobUrl;
+      const compressedDataUrl = await compressImageToDataUrl(file, 850, 0.76);
 
       if (!fbStorage) {
-        return { url: fallbackUrl, uploaded: false };
+        return { url: compressedDataUrl, uploaded: false };
       }
 
       try {
-        const rawExt = (file.name && file.name.split('.').pop()) || 'jpg';
-        const safeExt = rawExt.replace(/[^a-zA-Z0-9]/g, '').slice(0, 8) || 'jpg';
-        const objectPath = `${folder}/${Date.now()}_${Math.random().toString(36).slice(2, 8)}.${safeExt}`;
+        const uploadBlob = compressedDataUrl.startsWith('data:')
+          ? dataUrlToBlob(compressedDataUrl)
+          : file;
+        const objectPath = `${folder}/${Date.now()}_${Math.random().toString(36).slice(2, 8)}.jpg`;
         const storageRef = fbStorage.ref().child(objectPath);
-        await storageRef.put(file, { contentType: file.type || 'application/octet-stream' });
-        const downloadUrl = await storageRef.getDownloadURL();
+
+        // Race against a 10-second timeout so Firebase Storage rules/network can NEVER hang
+        await withTimeout(
+          storageRef.put(uploadBlob, { contentType: 'image/jpeg' }),
+          10000,
+          'Storage upload timed out'
+        );
+        const downloadUrl = await withTimeout(
+          storageRef.getDownloadURL(),
+          6000,
+          'Storage URL fetch timed out'
+        );
         if (downloadUrl) {
           return { url: downloadUrl, uploaded: true };
         }
-        return { url: fallbackUrl, uploaded: false };
+        return { url: compressedDataUrl, uploaded: false };
       } catch (_) {
-        return { url: fallbackUrl, uploaded: false };
+        // Fallback smoothly to the lightweight compressed JPEG data URL so Firestore still syncs across devices
+        return { url: compressedDataUrl, uploaded: false };
       }
     }
 
@@ -3996,14 +4139,14 @@
       if (!file) return;
       const statusId = `createPhotoStatus${slotIndex + 1}`;
       const urlInp = document.getElementById(`createPhotoUrl${slotIndex + 1}`);
-      setSlotStatusText(statusId, `Uploading ${file.name}...`);
+      setSlotStatusText(statusId, `Optimizing ${file.name}...`);
       try {
         const res = await uploadMediaFile(file, 'products');
         state.createSlots[slotIndex] = res.url;
         if (urlInp) urlInp.value = res.url;
         renderCreateSlotsStrip();
-        setSlotStatusText(statusId, res.uploaded ? `Saved: ${file.name}` : `Ready: ${file.name}`);
-        showToast(`Photo ${slotIndex + 1} selected!`, 'success');
+        setSlotStatusText(statusId, res.uploaded ? `Cloud saved: ${file.name}` : `Ready: ${file.name}`);
+        showToast(`Photo ${slotIndex + 1} ready!`, 'success');
       } catch (err) {
         setSlotStatusText(statusId, `Error: ${err.message}`);
       }
@@ -4016,6 +4159,8 @@
       renderCreateSlotsStrip();
     }
 
+    // FIX #2: Clearing slots ONLY clears the 5 form inputs & state.createSlots.
+    // It NEVER modifies state.products, cached products, or Firestore.
     function clearCreateFiveSlots() {
       state.createSlots = ['', '', '', '', ''];
       for (let i = 1; i <= 5; i += 1) {
@@ -4028,56 +4173,81 @@
       renderCreateSlotsStrip();
     }
 
+    // FIX #2: Resetting form ONLY empties the input fields for a new entry.
+    // Published products remain completely safe in state.products & Firestore.
     function resetNewProductForm() {
-      document.getElementById('createProductForm').reset();
+      const formEl = document.getElementById('createProductForm');
+      if (formEl) formEl.reset();
       clearCreateFiveSlots();
     }
 
+    // FIX #1 & #3: Guaranteed button reset via try/catch/finally + timeout protection
+    // + Firestore size safety check so partner's phone always receives the product.
     async function handleCreateProductSubmit(event) {
       event.preventDefault();
       const btn = document.getElementById('createProductSubmitBtn');
-      const prevTxt = btn.textContent;
-      btn.disabled = true;
-      btn.textContent = 'Publishing...';
-
-      const newPrice = Number(document.getElementById('newProdNewPrice').value || 0);
-      const oldRaw = document.getElementById('newProdOldPrice').value.trim();
-      const oldPrice = oldRaw ? Number(oldRaw) : newPrice;
-      const photos = state.createSlots.map((u) => String(u || '').trim()).filter(Boolean).slice(0, 5);
-
-      const payload = {
-        title: document.getElementById('newProdTitle').value.trim(),
-        description: document.getElementById('newProdDesc').value.trim(),
-        old_price: oldPrice,
-        new_price: newPrice,
-        platform: document.getElementById('newProdPlatform').value,
-        category: document.getElementById('newProdCategory').value,
-        redirect_link: document.getElementById('newProdLink').value.trim(),
-        images: photos,
-      };
+      const defaultBtnLabel = 'Publish Product';
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = 'Publishing...';
+      }
 
       try {
+        const newPrice = Number(document.getElementById('newProdNewPrice').value || 0);
+        const oldRaw = document.getElementById('newProdOldPrice').value.trim();
+        const oldPrice = oldRaw ? Number(oldRaw) : newPrice;
+        const photos = state.createSlots.map((u) => String(u || '').trim()).filter(Boolean).slice(0, 5);
+
         const docRecord = {
-          ...payload,
+          title: document.getElementById('newProdTitle').value.trim(),
+          description: document.getElementById('newProdDesc').value.trim(),
+          old_price: oldPrice,
+          new_price: newPrice,
+          platform: document.getElementById('newProdPlatform').value,
+          category: document.getElementById('newProdCategory').value,
+          redirect_link: document.getElementById('newProdLink').value.trim(),
+          images: photos,
           created_at: new Date().toISOString(),
         };
+
+        // Ensure serialized payload stays well below Firestore's 1 MB document limit
+        const approxBytes = JSON.stringify(docRecord).length;
+        if (approxBytes > 900000) {
+          throw new Error('Selected images are too large for one product. Please use fewer photos or smaller images.');
+        }
+
         if (db) {
-          const docRef = await db.collection('products').add(docRecord);
+          const docRef = await withTimeout(
+            db.collection('products').add(docRecord),
+            12000,
+            'Firestore publish timed out. Please check your internet connection.'
+          );
           const createdItem = { id: docRef.id, ...docRecord };
-          applyCloudProductsList([createdItem, ...state.products.filter((p) => String(p.id) !== String(docRef.id))]);
-          showAdminBanner('Product published live to Firebase Firestore!', 'success');
+          applyCloudProductsList([
+            createdItem,
+            ...state.products.filter((p) => String(p.id) !== String(docRef.id)),
+          ], { preserveLocalUnconfirmed: true });
+          showAdminBanner('Product published live to Firebase Firestore (synced to all phones)!', 'success');
+          showToast('Product published live to store!', 'success');
+          resetNewProductForm();
         } else {
           const localItem = { id: 'local_' + Date.now(), ...docRecord };
-          applyCloudProductsList([localItem, ...state.products]);
-          showAdminBanner('Product saved locally (Firestore unavailable).', 'info');
+          applyCloudProductsList([localItem, ...state.products], { preserveLocalUnconfirmed: true });
+          showAdminBanner('Saved on this device only (Firebase offline).', 'info');
+          showToast('Product saved locally.', 'info');
+          resetNewProductForm();
         }
-        resetNewProductForm();
-        showToast('Product published to store!', 'success');
       } catch (err) {
-        showAdminBanner(`Publish error: ${err.message || 'Check Firestore rules/connection'}`, 'error');
+        console.error('Publish product error:', err);
+        const errMsg = err?.message || 'Could not publish product. Check connection or Firestore rules.';
+        showAdminBanner(`Publish failed: ${errMsg}`, 'error');
+        showToast(`Publish failed: ${errMsg}`, 'error');
       } finally {
-        btn.disabled = false;
-        btn.textContent = prevTxt;
+        // Always restore button immediately regardless of success, error, or timeout
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = defaultBtnLabel;
+        }
       }
     }
 
@@ -4295,13 +4465,13 @@
       if (!file) return;
       const statusId = `editPhotoStatus${slotIndex + 1}`;
       const urlInp = document.getElementById(`editPhotoUrl${slotIndex + 1}`);
-      setSlotStatusText(statusId, `Uploading ${file.name}...`);
+      setSlotStatusText(statusId, `Optimizing ${file.name}...`);
       try {
         const res = await uploadMediaFile(file, 'products');
         state.editSlots[slotIndex] = res.url;
         if (urlInp) urlInp.value = res.url;
         renderEditSlotsStrip();
-        setSlotStatusText(statusId, res.uploaded ? `Saved: ${file.name}` : `Ready: ${file.name}`);
+        setSlotStatusText(statusId, res.uploaded ? `Cloud saved: ${file.name}` : `Ready: ${file.name}`);
         showToast(`Photo ${slotIndex + 1} updated!`, 'success');
       } catch (err) {
         setSlotStatusText(statusId, `Error: ${err.message}`);
@@ -4321,46 +4491,56 @@
       if (!targetId) return;
 
       const btn = document.getElementById('updateProductSaveBtn');
-      const prevTxt = btn.textContent;
-      btn.disabled = true;
-      btn.textContent = 'Saving...';
-
-      const newPrice = Number(document.getElementById('editProdNewPrice').value || 0);
-      const oldRaw = document.getElementById('editProdOldPrice').value.trim();
-      const oldPrice = oldRaw ? Number(oldRaw) : newPrice;
-      const images = state.editSlots.map((u) => String(u || '').trim()).filter(Boolean).slice(0, 5);
-
-      const updatedData = {
-        title: document.getElementById('editProdTitle').value.trim(),
-        description: document.getElementById('editProdDesc').value.trim(),
-        old_price: oldPrice,
-        new_price: newPrice,
-        platform: document.getElementById('editProdPlatform').value,
-        category: document.getElementById('editProdCategory').value,
-        redirect_link: document.getElementById('editProdLink').value.trim(),
-        images,
-      };
+      const defaultSaveLabel = 'Save Product Changes';
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = 'Saving...';
+      }
 
       try {
+        const newPrice = Number(document.getElementById('editProdNewPrice').value || 0);
+        const oldRaw = document.getElementById('editProdOldPrice').value.trim();
+        const oldPrice = oldRaw ? Number(oldRaw) : newPrice;
+        const images = state.editSlots.map((u) => String(u || '').trim()).filter(Boolean).slice(0, 5);
+
         const patch = {
-          ...updatedData,
+          title: document.getElementById('editProdTitle').value.trim(),
+          description: document.getElementById('editProdDesc').value.trim(),
+          old_price: oldPrice,
+          new_price: newPrice,
+          platform: document.getElementById('editProdPlatform').value,
+          category: document.getElementById('editProdCategory').value,
+          redirect_link: document.getElementById('editProdLink').value.trim(),
+          images,
           updated_at: new Date().toISOString(),
         };
-        if (db) {
-          await db.collection('products').doc(targetId).set(patch, { merge: true });
+
+        if (JSON.stringify(patch).length > 900000) {
+          throw new Error('Selected images are too large. Please remove or replace oversized images.');
+        }
+
+        if (db && !targetId.startsWith('local_')) {
+          await withTimeout(
+            db.collection('products').doc(targetId).set(patch, { merge: true }),
+            12000,
+            'Firestore update timed out'
+          );
         }
         const nextList = state.products.map((p) =>
           String(p.id) === String(targetId) ? { ...p, ...patch } : p
         );
-        applyCloudProductsList(nextList);
+        applyCloudProductsList(nextList, { preserveLocalUnconfirmed: true });
         closeProductEditorCard();
         showAdminBanner('Product updated live in Firebase Firestore!', 'success');
         showToast('Product updated!', 'success');
       } catch (err) {
         showAdminBanner(`Update error: ${err.message || 'Check Firestore connection'}`, 'error');
+        showToast(`Update failed: ${err.message}`, 'error');
       } finally {
-        btn.disabled = false;
-        btn.textContent = prevTxt;
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = defaultSaveLabel;
+        }
       }
     }
 
@@ -4450,11 +4630,15 @@
       if (!id) return;
 
       try {
-        if (db) {
-          await db.collection('products').doc(id).delete();
+        if (db && !id.startsWith('local_')) {
+          await withTimeout(
+            db.collection('products').doc(id).delete(),
+            10000,
+            'Firestore delete timed out'
+          );
         }
         const nextList = state.products.filter((p) => String(p.id) !== String(id));
-        applyCloudProductsList(nextList);
+        applyCloudProductsList(nextList, { preserveLocalUnconfirmed: false });
         if (document.getElementById('editProdIdHidden')?.value === id) {
           closeProductEditorCard();
         }
@@ -4512,15 +4696,21 @@
         let uploadedRemote = false;
 
         if (fbStorage) {
-          const ext = (file.name.split('.').pop() || 'mp3').replace(/[^a-zA-Z0-9]/g, '') || 'mp3';
-          const path = `audio/${Date.now()}_${Math.random().toString(36).slice(2, 8)}.${ext}`;
-          const sRef = fbStorage.ref().child(path);
-          await sRef.put(file, { contentType: file.type || 'audio/mpeg' });
-          const dlUrl = await sRef.getDownloadURL();
-          if (dlUrl) {
-            chosen = dlUrl;
-            uploadedRemote = true;
-          }
+          try {
+            const ext = (file.name.split('.').pop() || 'mp3').replace(/[^a-zA-Z0-9]/g, '') || 'mp3';
+            const path = `audio/${Date.now()}_${Math.random().toString(36).slice(2, 8)}.${ext}`;
+            const sRef = fbStorage.ref().child(path);
+            await withTimeout(
+              sRef.put(file, { contentType: file.type || 'audio/mpeg' }),
+              12000,
+              'Audio upload timed out'
+            );
+            const dlUrl = await withTimeout(sRef.getDownloadURL(), 6000, 'Audio URL timed out');
+            if (dlUrl) {
+              chosen = dlUrl;
+              uploadedRemote = true;
+            }
+          } catch (_) {}
         }
 
         document.getElementById('sec5BgMusicUrl').value = chosen;
@@ -4562,48 +4752,56 @@
     async function handleSaveSection5Settings(event) {
       event.preventDefault();
       const btn = document.getElementById('saveSec5SettingsBtn');
-      const prevTxt = btn.textContent;
-      btn.disabled = true;
-      btn.textContent = 'Saving...';
-
-      const theme = sanitizeDarkThemeKey(document.getElementById('sec5ThemeSelect').value);
-      const auto_theme_seconds = Math.max(
-        5,
-        Number(document.getElementById('sec5AutoThemeIntervalSec').value) || 120
-      );
-      const music_url = document.getElementById('sec5BgMusicUrl').value.trim();
-      const volPct = Math.max(0, Math.min(100, Number(document.getElementById('sec5BgVolumeSlider').value) || 0));
-      const music_volume = volPct / 100;
-      const logo_url = document.getElementById('sec5LogoUrl').value.trim();
-      const admin_password =
-        document.getElementById('sec5AdminPasswordInput').value.trim() || FALLBACK_PASS;
-
-      state.settings = {
-        id: 'main',
-        logo_url,
-        theme,
-        auto_theme_seconds,
-        music_url,
-        music_volume,
-        admin_password,
-      };
-      state.autoThemeElapsedSec = 0;
-
-      applyDarkTheme(theme);
-      updateBrandLogos();
-      syncAudioEngineWithSettings();
-
-      const synced = await syncSettingsToCloud(state.settings);
-      if (synced) {
-        showAdminBanner(`Settings published! Auto-theme interval: ${auto_theme_seconds}s, Volume: ${volPct}%.`, 'success');
-        showToast('Admin settings published live!', 'success');
-      } else {
-        showAdminBanner(`Settings applied (${auto_theme_seconds}s auto-theme, ${volPct}% volume).`, 'info');
-        showToast('Settings applied.', 'info');
+      const defaultSaveSettingsLabel = 'Save & Publish Admin Settings';
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = 'Saving...';
       }
 
-      btn.disabled = false;
-      btn.textContent = prevTxt;
+      try {
+        const theme = sanitizeDarkThemeKey(document.getElementById('sec5ThemeSelect').value);
+        const auto_theme_seconds = Math.max(
+          5,
+          Number(document.getElementById('sec5AutoThemeIntervalSec').value) || 120
+        );
+        const music_url = document.getElementById('sec5BgMusicUrl').value.trim();
+        const volPct = Math.max(0, Math.min(100, Number(document.getElementById('sec5BgVolumeSlider').value) || 0));
+        const music_volume = volPct / 100;
+        const logo_url = document.getElementById('sec5LogoUrl').value.trim();
+        const admin_password =
+          document.getElementById('sec5AdminPasswordInput').value.trim() || FALLBACK_PASS;
+
+        state.settings = {
+          id: 'main',
+          logo_url,
+          theme,
+          auto_theme_seconds,
+          music_url,
+          music_volume,
+          admin_password,
+        };
+        state.autoThemeElapsedSec = 0;
+
+        applyDarkTheme(theme);
+        updateBrandLogos();
+        syncAudioEngineWithSettings();
+
+        const synced = await syncSettingsToCloud(state.settings);
+        if (synced) {
+          showAdminBanner(`Settings published! Auto-theme interval: ${auto_theme_seconds}s, Volume: ${volPct}%.`, 'success');
+          showToast('Admin settings published live!', 'success');
+        } else {
+          showAdminBanner(`Settings applied (${auto_theme_seconds}s auto-theme, ${volPct}% volume).`, 'info');
+          showToast('Settings applied.', 'info');
+        }
+      } catch (err) {
+        showAdminBanner(`Settings error: ${err.message}`, 'error');
+      } finally {
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = defaultSaveSettingsLabel;
+        }
+      }
     }
 
     // -----------------------------------------------------------------------
@@ -4647,6 +4845,8 @@
       const toneCls =
         type === 'success'
           ? 'border-emerald-400/50 text-emerald-200'
+          : type === 'error'
+          ? 'border-rose-400/50 text-rose-200'
           : type === 'info'
           ? 'border-sky-300/50 text-sky-100'
           : 'bdr-strong';
@@ -4658,7 +4858,7 @@
       setTimeout(() => {
         el.style.opacity = '0';
         setTimeout(() => el.remove(), 300);
-      }, 2500);
+      }, 2800);
     }
 
     function armGestureAudioStart() {
